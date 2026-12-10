@@ -1,73 +1,107 @@
-# DJLab — Set Journey
+# DJLab
 
-A C++11 DJ session simulator focused on ownership, polymorphic copies and a bounded LRU cache. **Set Journey** compares the original playlist with a simple tempo-based suggestion and shows the actual cache events for both routes.
+A C++11 simulator of a DJ's track library, a two-deck mixer and the cache between them. It's an SPL
+assignment from BGU. The point of the exercise was memory: who owns each track, when it gets copied,
+and making sure nothing leaks or dangles when the cache throws something out.
 
-This project simulates track preparation and deck transitions. It does not decode MP3/WAV files, play audio, detect beats from sound or perform real audio mixing. Waveforms are synthetic and quality scores are illustrative formulas.
+To be clear, there's no audio. It doesn't decode MP3 or WAV, play anything or detect beats. The tracks
+are metadata, the waveforms are random numbers, and the "quality" scores are just formulas.
 
-## Quick start
+On top of the assignment I added **Set Journey**: give it a playlist, and it suggests an order with
+smaller tempo jumps between songs, replays both orders through the real cache, and writes an HTML
+report comparing them.
 
-Use Linux, macOS with a C++ compiler and Make, or Ubuntu in WSL on Windows. Commands run from the `DJLab` directory:
+## Build and run
+
+Linux or macOS with g++ and make. On Windows, use WSL (Ubuntu) rather than PowerShell.
 
 ```bash
-make
-make demo
+make            # builds bin/dj_manager
+make test       # 21 test scenarios
+make demo       # writes report.html from examples/night_drive.txt
 ```
 
-Open `report.html` in your browser. The included `demo-preview/set-journey.html` can also be opened directly without compiling.
+Open `report.html` in a browser. If you don't want to compile anything, `demo-preview/set-journey.html`
+is a report I generated earlier.
+
+Other commands:
 
 ```bash
-./bin/dj_manager journey examples/night_drive.txt night-drive report.html
-./bin/dj_manager demo
-./bin/dj_manager interactive
-make test
-make sanitize
+./bin/dj_manager journey <config> <playlist> <out.html>   # Set Journey for one playlist
+./bin/dj_manager demo                                     # run every playlist in bin/dj_config.txt
+./bin/dj_manager interactive                              # pick a playlist from a menu
+make sanitize                                             # build and test with ASan + UBSan
 ```
 
-`demo` and `interactive` use `bin/dj_config.txt`. The `journey` command accepts a config path, playlist name and output HTML path. The output directory must already exist. Usage errors return 2; configuration/runtime errors return 1. Old exercise CLI flags have been replaced by these commands.
+Exit codes: 2 for a wrong command line, 1 for a bad config or a runtime error.
 
-## What the report demonstrates
+## Set Journey
 
-The example contains eight track requests and a two-slot cache. Both routes start with an empty controller cache.
+The example playlist has 8 requests and a cache with room for 2 tracks:
 
-| Metric | Original route | Suggested route |
-| --- | ---: | ---: |
-| Sum of absolute adjacent BPM changes | 98 | 22 |
+| | Original order | Suggested order |
+|---|---:|---:|
+| Total BPM jumps between songs | 98 | 22 |
 | Cache hits | 0 | 3 |
 | Cache misses | 8 | 5 |
 | Evictions | 6 | 3 |
 
-The suggestion keeps the opening track, then repeatedly chooses the nearest remaining BPM. Ties preserve input order; repeated requests remain present. If its total BPM jump exceeds the original route, the original is retained. Complexity is O(n²) time and O(n) auxiliary space. It does not claim global optimality and does not consider musical key, mood or artist variety. Consecutive repeats can improve these metrics without making a better live set.
+The suggestion is greedy. It keeps the first song, and then keeps picking the remaining song whose
+BPM is closest to the current one (ties keep the original order). If the result has bigger total
+jumps than the original, it gives back the original. It's O(n²) and it's not optimal. It also doesn't
+know anything about key, mood or artist, so a lower number doesn't always mean a better set.
 
-The report uses original BPM metadata, before mixer auto-sync. The mixer changes only its own clone when synchronizing. The report replays requests through `DJControllerService`; its cache numbers are not a separately simulated approximation.
+The cache numbers in the report aren't estimated. Both orders are actually replayed through
+`DJControllerService`, each starting with an empty cache.
 
-## Ownership and structure
+## Who owns what
 
-| Component | Owns | Borrowed pointers |
-| --- | --- | --- |
-| `DJLibraryService` | Library tracks and current playlist | `findTrack()` returns a playlist track |
-| `Playlist` | Linked-list nodes and each track | `getTracks()` and `find_track()` do not transfer ownership |
-| `LRUCache` | Slots containing `PointerWrapper<AudioTrack>` | `get()` is valid until eviction, clear, or destruction |
-| `MixingEngineService` | Independent polymorphic track clones on decks | Input track is only borrowed during loading |
-| `PointerWrapper` | One object, never an array | `get()` borrows; `release()` transfers ownership |
+This table is basically the assignment:
 
-`AudioTrack` implements the Rule of Five for its waveform buffer. Playlist copies clone every track; moves transfer nodes. `PointerWrapper` is move-only. The small cache uses vector scans: lookup, insertion and eviction selection are O(capacity), not O(1). Playlist append scans the linked list; building a playlist is O(n²). These choices keep the original structure visible and are suitable for the small included examples.
+| Class | Owns | Hands out without giving ownership |
+|---|---|---|
+| `DJLibraryService` | all library tracks, the current playlist | `findTrack()` |
+| `Playlist` | its linked-list nodes and their tracks | `getTracks()`, `find_track()` |
+| `LRUCache` | slots holding `PointerWrapper<AudioTrack>` | `get()`, valid until the track is evicted |
+| `MixingEngineService` | its own clone of the track on each deck | borrows the input only while loading |
+| `PointerWrapper` | exactly one object | `get()` borrows, `release()` gives it away |
 
-## Configuration
+`AudioTrack` follows the Rule of Five for its waveform buffer. Copying a playlist clones every
+track, and moving one just moves the nodes. `PointerWrapper` is the assignment's hand-written
+`unique_ptr` and can only be moved. In real code you'd use `std::unique_ptr`.
 
-See `examples/night_drive.txt`. Library IDs must be contiguous from 1, but lines may appear out of order. Titles must be unique because the existing cache uses titles as keys. Playlist indices may repeat. Parsing is transactional: rejected input leaves the previous configuration unchanged.
+The cache and the playlist use simple linear scans (O(capacity) lookup, O(n) append). That's fine
+for these sizes, and it keeps the original structure easy to follow.
 
-Supported ranges: cache capacity 1–1024, BPM 1–1000, duration 1–86400 seconds, MP3 bitrate 1–320, tags 0/1, WAV sample rate 1–384000 and bit depth 8/16/24/32. These are simulator bounds, not an audio-format validation specification. Commas inside fields and quoted CSV are not supported. `auto_sync` accepts true/false or 1/0.
+## Config file
 
-## Verification and limits
+See `examples/night_drive.txt` for the format. A few rules:
 
-See [validation](docs/VALIDATION.md) for actual commands and results, including the LeakSanitizer environment limitation. The suite checks ownership, deep copies, injected failures, LRU order, config rejection, deck isolation and report escaping.
+- Library IDs start at 1 and have no gaps, but the lines can be in any order.
+- Titles have to be unique, because the cache uses the title as its key.
+- A playlist can repeat a track.
+- If any line is invalid, the whole file is rejected and the previous config stays.
+- No commas inside fields and no quoted CSV.
 
-The simulator is single-threaded. No real-time audio guarantees, concurrent cache access or persistent storage are provided. `PointerWrapper` is retained as an educational implementation; a production application would normally use `std::unique_ptr`. Tests cover selected failures, not every possible allocation failure. No Windows-native executable is included; compile under WSL.
+## What I fixed
 
-## Walkthrough and history
+The version I submitted had a few real bugs, and fixing them is most of the work in this repo:
 
-- [Start here — Hebrew](START_HERE_HE.md)
-- [Changes and rationale](docs/CHANGES.md)
-- [Origin and attribution](NOTICE.md)
+- A cache hit fell through and cloned the track anyway, so it was reported as a miss. On the sample
+  config, the old build reported 0 hits and 10 misses. It reports 7 hits and 3 misses now.
+- Playlists were built in reverse order, and a failed deep copy leaked the nodes it had already copied.
+- Shrinking the cache dropped entries by their position in the vector, not by how recently they were used.
+- Mixer BPM sync moved halfway toward the other deck instead of all the way.
+- The library service could be copied by accident, which meant two owners for the same raw pointers.
+- Bad config values were silently skipped, which shifted every track index after them.
 
-The original classes and C++11 style remain: headers/sources, explicit loops, the linked playlist, Rule of Five and pointer wrapper. The additions were developed with AI assistance and should be reviewed and understood before presenting them as your own work.
+Each of these has a test in `tests/tests.cpp`. `make sanitize` runs the same tests with
+AddressSanitizer and UBSan and comes up clean. I couldn't get a full LeakSanitizer run on my test
+machine (it couldn't read `/proc` there), so I can't say for sure there are no leaks.
+
+## Limits
+
+- Single-threaded. There's no locking around the cache.
+- Nothing is saved between runs.
+- No native Windows build, use WSL.
+- Some parts of the code were improved with help from AI tools.
